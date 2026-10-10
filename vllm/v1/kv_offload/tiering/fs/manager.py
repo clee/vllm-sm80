@@ -16,20 +16,28 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
+import threading
+from collections import Counter, OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from typing_extensions import override
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
+    OffloadingConnectorStats,
+)
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
     Medium,
     OffloadingEvent,
+    OffloadingGaugeMetadata,
+    OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -82,6 +90,22 @@ class FileSystemTierManager(SecondaryTierManager):
 
     allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
+    CACHE_BYTES = "vllm:kv_offload_fs_cache_bytes"
+    CACHE_ENTRIES = "vllm:kv_offload_fs_cache_entries"
+
+    @classmethod
+    def build_metric_definitions(
+        cls, extra_config: dict[str, Any]
+    ) -> dict[str, OffloadingMetricMetadata]:
+        del extra_config
+        return {
+            cls.CACHE_BYTES: OffloadingGaugeMetadata(
+                documentation="Current filesystem KV cache block-data bytes."
+            ),
+            cls.CACHE_ENTRIES: OffloadingGaugeMetadata(
+                documentation="Current filesystem KV cache block entry count."
+            ),
+        }
 
     def __init__(
         self,
@@ -93,6 +117,7 @@ class FileSystemTierManager(SecondaryTierManager):
         n_write_threads: int = 16,
         enable_kv_events: bool = False,
         locality: str | None = None,
+        max_bytes: int | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ):
@@ -114,6 +139,8 @@ class FileSystemTierManager(SecondaryTierManager):
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
 
+            max_bytes: Maximum block-data bytes stored by this filesystem tier.
+                ``None`` preserves the historical unbounded behavior.
         """
         super().__init__(
             offloading_spec,
@@ -122,6 +149,13 @@ class FileSystemTierManager(SecondaryTierManager):
             backpressure_detector,
             access_mode=access_mode,
         )
+        if isinstance(max_bytes, bool) or (
+            max_bytes is not None and not isinstance(max_bytes, int)
+        ):
+            raise TypeError("max_bytes must be a non-negative integer or None")
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer or None")
+        self.max_bytes = max_bytes
         self.locality = Locality(locality) if locality is not None else None
 
         self.events: list[OffloadingEvent] | None = None
@@ -153,6 +187,9 @@ class FileSystemTierManager(SecondaryTierManager):
         # count their keys; stores count the blocks actually written (set by
         # the pool worker, same ordering as _load_progress).
         self._job_block_counts: dict[JobId, int] = {}
+        self._load_paths: dict[JobId, list[str]] = {}
+        self._skipped_store_jobs: set[JobId] = set()
+        self._evicted_store_keys: dict[JobId, list[OffloadKey]] = {}
 
         self._block_size: int = self.block_size_bytes
 
@@ -163,6 +200,13 @@ class FileSystemTierManager(SecondaryTierManager):
             blocks_per_file=offloading_spec.blocks_per_chunk,
             parallel_agnostic=True,
         )
+        self._storage_dir = f"{self.file_mapper.base_path}_r{self.file_mapper.rank}"
+        self._capacity_lock = threading.Lock()
+        self._entries: OrderedDict[str, int] = OrderedDict()
+        self._cache_bytes = 0
+        self._reserved_bytes = 0
+        self._protected_paths: Counter[str] = Counter()
+        self._writing_paths: set[str] = set()
 
         config_path = self.file_mapper.get_config_file_path()
 
@@ -176,6 +220,13 @@ class FileSystemTierManager(SecondaryTierManager):
                     json.dump(
                         self.file_mapper.get_run_config(), f, indent=2, sort_keys=True
                     )
+
+        if max_bytes is not None and self.access_mode.can_write:
+            self._scan_cache()
+            with self._capacity_lock:
+                self._evict_locked(max(self._cache_bytes - max_bytes, 0), set())
+            if self._cache_bytes > max_bytes:
+                raise OSError("Cannot reduce existing filesystem cache to max_bytes")
 
         # Prefer O_DIRECT to bypass the page cache, but fall back to buffered
         # I/O on filesystems that reject it (e.g. overlayfs, some NFS mounts)
@@ -206,7 +257,175 @@ class FileSystemTierManager(SecondaryTierManager):
         result = self._lookup_manager.lookup(key, req_context)
         if result is None:
             return LookupResult.RETRY
+        if result and self.max_bytes is not None:
+            # [local patch] LRU recency: re-order the hit so the capacity
+            # bound evicts cold files first. (touch() was removed from the
+            # tiering API upstream; lookup HIT is the access signal now.)
+            path = self.file_mapper.get_file_name(key)
+            with self._capacity_lock:
+                if path in self._entries:
+                    self._entries.move_to_end(path)
         return LookupResult.HIT if result else LookupResult.MISS
+
+    def _scan_cache(self) -> None:
+        """Build the LRU index once at startup from file modification times."""
+        entries = []
+        if os.path.isdir(self._storage_dir):
+            for dirpath, _, filenames in os.walk(self._storage_dir):
+                for filename in filenames:
+                    if not filename.endswith(".bin"):
+                        continue
+                    path = os.path.join(dirpath, filename)
+                    try:
+                        stat = os.stat(path)
+                    except FileNotFoundError:
+                        continue
+                    entries.append((stat.st_mtime_ns, path, stat.st_size))
+        entries.sort()
+        self._entries.update((path, size) for _, path, size in entries)
+        self._cache_bytes = sum(self._entries.values())
+
+    @staticmethod
+    def _path_key(path: str) -> OffloadKey | None:
+        try:
+            group_dir = os.path.basename(os.path.dirname(path))
+            group_idx = int(group_dir.rsplit("_g", 1)[1])
+            block_hash = bytes.fromhex(os.path.basename(path)[:-4])
+            return make_offload_key(block_hash, group_idx)
+        except (IndexError, ValueError):
+            return None
+
+    def _evict_locked(
+        self, bytes_to_free: int, protected: set[str]
+    ) -> tuple[list[OffloadKey], int]:
+        if bytes_to_free <= 0:
+            return [], 0
+        evicted = []
+        freed = 0
+        candidates = []
+        available = 0
+        for path, size in self._entries.items():
+            if path in protected or path in self._protected_paths:
+                continue
+            candidates.append((path, size))
+            available += size
+            if available >= bytes_to_free:
+                break
+        if available < bytes_to_free:
+            return [], 0
+        for path, size in candidates:
+            if freed >= bytes_to_free:
+                break
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+            self._entries.pop(path, None)
+            self._cache_bytes -= size
+            freed += size
+            key = self._path_key(path)
+            if key is not None:
+                evicted.append(key)
+        return evicted, freed
+
+    def _store_batch(self, job_id: JobId, paths: list[str], offsets: list[int]) -> int:
+        if self.max_bytes is None:
+            return batch_store_block(
+                paths,
+                self._primary_kv_view,
+                offsets,
+                self._block_size,
+                self._use_o_direct,
+            )
+        unique = dict(zip(paths, offsets))
+        with self._capacity_lock:
+            if self._writing_paths.intersection(unique):
+                self._skipped_store_jobs.add(job_id)
+                return 0
+            missing = []
+            for path, offset in unique.items():
+                if path in self._entries and not os.path.exists(path):
+                    self._cache_bytes -= self._entries.pop(path)
+                if path in self._entries:
+                    self._entries.move_to_end(path)
+                elif os.path.exists(path):
+                    try:
+                        size = os.path.getsize(path)
+                    except OSError:
+                        missing.append((path, offset))
+                    else:
+                        self._entries[path] = size
+                        self._cache_bytes += size
+                else:
+                    missing.append((path, offset))
+
+            needed = len(missing) * self._block_size
+            if self.max_bytes is not None:
+                if needed > self.max_bytes:
+                    self._skipped_store_jobs.add(job_id)
+                    logger.warning(
+                        "Skipping filesystem KV cache store for job %s: "
+                        "the batch does not fit in max_bytes=%s.",
+                        job_id,
+                        self.max_bytes,
+                    )
+                    return 0
+                required = max(
+                    self._cache_bytes + self._reserved_bytes + needed - self.max_bytes,
+                    0,
+                )
+                evicted, freed = self._evict_locked(required, set(unique))
+                if evicted:
+                    self._evicted_store_keys[job_id] = evicted
+                required -= freed
+                if required > 0:
+                    self._skipped_store_jobs.add(job_id)
+                    logger.warning(
+                        "Skipping filesystem KV cache store for job %s: "
+                        "the batch does not fit in max_bytes=%s.",
+                        job_id,
+                        self.max_bytes,
+                    )
+                    return 0
+            if not missing:
+                return 0
+            store_paths = [path for path, _ in missing]
+            self._reserved_bytes += needed
+            self._protected_paths.update(store_paths)
+            self._writing_paths.update(store_paths)
+
+        try:
+            written = batch_store_block(
+                store_paths,
+                self._primary_kv_view,
+                [offset for _, offset in missing],
+                self._block_size,
+                self._use_o_direct,
+            )
+        finally:
+            with self._capacity_lock:
+                self._reserved_bytes -= needed
+                self._unprotect(store_paths)
+                self._writing_paths.difference_update(store_paths)
+                for path in store_paths:
+                    try:
+                        size = os.path.getsize(path)
+                    except FileNotFoundError:
+                        size = 0
+                    except OSError:
+                        size = self._block_size
+                    self._cache_bytes += size - self._entries.pop(path, 0)
+                    if size:
+                        self._entries[path] = size
+        return written
+
+    def _unprotect(self, paths: Iterable[str]) -> None:
+        for path in paths:
+            self._protected_paths[path] -= 1
+            if self._protected_paths[path] == 0:
+                del self._protected_paths[path]
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
@@ -217,13 +436,7 @@ class FileSystemTierManager(SecondaryTierManager):
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
-            self._job_block_counts[job_id] = batch_store_block(
-                paths,
-                self._primary_kv_view,
-                offsets,
-                self._block_size,
-                self._use_o_direct,
-            )
+            self._job_block_counts[job_id] = self._store_batch(job_id, paths, offsets)
 
         self._pool.enqueue_store(job_id, 1, [store_task])
 
@@ -252,6 +465,10 @@ class FileSystemTierManager(SecondaryTierManager):
             # TODO (varun): Path generation is expensive. Consider doing in
             # Scheduler thread.
             paths = [self.file_mapper.get_file_name(k) for k in keys]
+            if self.max_bytes is not None:
+                with self._capacity_lock:
+                    self._load_paths[job_id] = paths
+                    self._protected_paths.update(paths)
             offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
             assert len(paths) == len(offsets)
 
@@ -292,12 +509,19 @@ class FileSystemTierManager(SecondaryTierManager):
             raise next(iter(self._job_errors.values()))
         results = []
         for finished in self._pool.get_finished():
-            block_count = self._job_block_counts.pop(finished.job_id, None)
+            job_id = finished.job_id
+            with self._capacity_lock:
+                self._unprotect(self._load_paths.pop(job_id, ()))
+                skipped = job_id in self._skipped_store_jobs
+                self._skipped_store_jobs.discard(job_id)
+                evicted = self._evicted_store_keys.pop(job_id, ())
+            success = finished.success and not skipped
+            block_count = self._job_block_counts.pop(job_id, None)
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
             )
-            job = self._store_jobs.pop(finished.job_id, None)
-            if job is not None and finished.success:
+            job = self._store_jobs.pop(job_id, None)
+            if job is not None and success:
                 # Successful store makes previously absent keys known-present.
                 self._lookup_manager.mark_present(job.keys)
                 if self.events is not None and job.keys:
@@ -315,9 +539,23 @@ class FileSystemTierManager(SecondaryTierManager):
                             ],
                         )
                     )
-            load_keys = self._load_job_keys.pop(finished.job_id, None)
-            num_succeeded = self._load_progress.pop(finished.job_id, 0)
-            if load_keys is not None and not finished.success:
+            if evicted:
+                # [local patch] The capacity bound deleted these files; do not
+                # leave them known-present in the lookup cache and announce
+                # the removal to the scheduler.
+                self._lookup_manager.mark_miss(evicted)
+                if self.events is not None:
+                    self.events.append(
+                        OffloadingEvent(
+                            keys=evicted,
+                            medium=self.medium,
+                            removed=True,
+                            locality=self.locality,
+                        )
+                    )
+            load_keys = self._load_job_keys.pop(job_id, None)
+            num_succeeded = self._load_progress.pop(job_id, 0)
+            if load_keys is not None and not success:
                 # A batched load stops at the first bad block and reports how
                 # many loaded before it. Those earlier blocks are kept in the
                 # primary tier (reported via successful_keys); only this block
@@ -327,7 +565,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 self._lookup_manager.mark_miss(failed)
                 results.append(
                     JobResult(
-                        job_id=finished.job_id,
+                        job_id=job_id,
                         success=False,
                         successful_keys=tuple(successful) if successful else None,
                         transfer_time=finished.transfer_time,
@@ -338,14 +576,23 @@ class FileSystemTierManager(SecondaryTierManager):
                 continue
             results.append(
                 JobResult(
-                    job_id=finished.job_id,
-                    success=finished.success,
+                    job_id=job_id,
+                    success=success,
                     transfer_time=finished.transfer_time,
                     transfer_bytes=transfer_bytes,
                     finished_at=finished.finished_at,
                 )
             )
         return results
+
+    @override
+    def get_stats(self) -> OffloadingConnectorStats | None:
+        if self.max_bytes is None:
+            return None
+        stats = OffloadingConnectorStats()
+        stats.set_gauge(self.CACHE_BYTES, self._cache_bytes)
+        stats.set_gauge(self.CACHE_ENTRIES, len(self._entries))
+        return stats
 
     @override
     def take_events(self) -> Iterable[OffloadingEvent]:
