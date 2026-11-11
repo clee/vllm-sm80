@@ -5,6 +5,7 @@
 import mmap
 import os
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from torch import nn
@@ -70,6 +71,29 @@ def _maps_entry(ptr: int) -> tuple[str, int]:
     return "", 0
 
 
+_read_pool: ThreadPoolExecutor | None = None
+
+
+def _disk_read_threads() -> int:
+    """[local patch] Row-read threads for PLE disk offload; 1 = upstream serial."""
+    threads_env = os.environ.get("VLLM_PLE_DISK_THREADS")
+    if threads_env is None:
+        return max(8, min(48, 2 * (os.cpu_count() or 8)))
+    threads = int(threads_env)
+    if threads < 1:
+        raise ValueError("VLLM_PLE_DISK_THREADS must be >= 1")
+    return threads
+
+
+def _get_read_pool() -> ThreadPoolExecutor:
+    global _read_pool
+    if _read_pool is None:
+        _read_pool = ThreadPoolExecutor(
+            max_workers=_disk_read_threads(), thread_name_prefix="ple-disk-read"
+        )
+    return _read_pool
+
+
 class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
     """PLE rows read on the host from the checkpoint shard files.
 
@@ -89,6 +113,11 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         self._bound = False
         self._fds: dict[str, int] = {}
         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        # [local patch] Parallel row reads: NVMe random reads need a queue
+        # depth a single Python loop cannot issue. The pool is process-wide
+        # (one instance per PLE layer); reads stay serial within a step.
+        self._read_threads = _disk_read_threads()
+        self._read_chunk = max(1, int(os.environ.get("VLLM_PLE_DISK_CHUNK", "8")))
 
     def allocate_embedding_weight(
         self,
@@ -187,7 +216,23 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             os.posix_fadvise(
                 fd, lo * page, (hi - lo + 1) * page, os.POSIX_FADV_WILLNEED
             )
-        for row, fd, offset in zip(rows.numpy(), fds[shard].tolist(), start.tolist()):
+        targets = list(zip(rows.numpy(), fds[shard].tolist(), start.tolist()))
+        if self._read_threads > 1 and len(targets) > 1:
+            pool = _get_read_pool()
+            futures = [
+                pool.submit(
+                    self._pread_rows, targets[a : a + self._read_chunk], row_bytes
+                )
+                for a in range(0, len(targets), self._read_chunk)
+            ]
+            for future in futures:
+                future.result()
+        else:
+            self._pread_rows(targets, row_bytes)
+
+    @staticmethod
+    def _pread_rows(targets: list, row_bytes: int) -> None:
+        for row, fd, offset in targets:
             if os.preadv(fd, [row], offset) != row_bytes:
                 raise ValueError(
                     f"PLE shard file {os.readlink(f'/proc/self/fd/{fd}')} is "
