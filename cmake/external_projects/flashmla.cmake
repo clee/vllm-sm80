@@ -18,8 +18,10 @@ if(FLASH_MLA_SRC_DIR)
 else()
   FetchContent_Declare(
         flashmla
-        GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
-        GIT_TAG b18ed7442d7da2fdc38eac11436e28acc04cb1e6
+        # MISTRAL: vllm-project/FlashMLA plus SM100 sparse-MQA BF16 / 528-byte FP8
+        # kernels for Mistral Large 5 (mickaelseznec/sm100-sparse-mqa-fp8).
+        GIT_REPOSITORY https://github.com/mickaelseznec/FlashMLA
+        GIT_TAG 36bfb491238f26b89968803fcc32206b6b7cbe92
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
@@ -80,7 +82,8 @@ if(FLASH_MLA_ARCHS)
 
         # sm100 sparse prefill
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu
-        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head128/instantiations/phase1_k512.cu
+        # MISTRAL: sm100/prefill/sparse/fwd/head128 was folded into fwd_for_small_topk
+        # (listed below) by the FlashMLA sync under the pinned commit.
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu
 
         # sm100 sparse decode
@@ -175,6 +178,29 @@ if(FLASH_MLA_ARCHS)
     set_gencode_flags_for_srcs(
         SRCS "${FlashMLA_SOURCES}"
         CUDA_ARCHS "${FLASH_MLA_ARCHS}")
+
+    # MISTRAL: sm100 sparse MQA (head dim 256, BF16 and 528-byte FP8 KV) for
+    # Mistral Large 5. Its FP8 gather kernel has no __CUDA_ARCH__ guard and
+    # uses SM100-only conversions, so ptxas rejects it for sm_90a: build these
+    # sources for the SM10x targets only (10.0a when none was requested, so the
+    # host symbols stay defined in Hopper-only builds).
+    set(FlashMLA_SM100_MQA_SOURCES
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/combine.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_bf16/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head128_bf16/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/gather.cu
+    )
+    set(FLASH_MLA_SM100_ARCHS ${FLASH_MLA_ARCHS})
+    list(FILTER FLASH_MLA_SM100_ARCHS INCLUDE REGEX "^1[0-9]\\.")
+    if(NOT FLASH_MLA_SM100_ARCHS)
+        set(FLASH_MLA_SM100_ARCHS "10.0a")
+    endif()
+    message(STATUS "FlashMLA sparse MQA CUDA architectures: ${FLASH_MLA_SM100_ARCHS}")
+    set_gencode_flags_for_srcs(
+        SRCS "${FlashMLA_SM100_MQA_SOURCES}"
+        CUDA_ARCHS "${FLASH_MLA_SM100_ARCHS}")
+    list(APPEND FlashMLA_SOURCES ${FlashMLA_SM100_MQA_SOURCES})
 
     set_gencode_flags_for_srcs(
         SRCS "${FlashMLA_Extension_SOURCES}"
