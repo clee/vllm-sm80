@@ -40,6 +40,7 @@ QuantizationMethods = Literal[
     "inkling2",
     "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
     "mistral_bf16_mxfp4_mxfp8_routed_experts",
+    "mistral_w8a16_mxfp4_routed_experts",
     "online",
     # Below are online quant shorthand names (see vllm.config.quantization).
     # Listed here as strings to avoid a circular import; kept in sync with
@@ -141,8 +142,10 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
         ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
         ML5_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
+        ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION,
         MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
         MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
+        MistralW8A16Mxfp4RoutedExpertsConfig,
     )
 
     from .auto_awq import AutoAWQConfig
@@ -198,6 +201,9 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         ),
         ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION: (
             MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
+        ),
+        ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION: (
+            MistralW8A16Mxfp4RoutedExpertsConfig
         ),
         "humming": HummingConfig,
         "online": OnlineQuantizationConfig,

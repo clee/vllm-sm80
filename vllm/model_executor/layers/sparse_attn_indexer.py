@@ -55,6 +55,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_and_maybe_dequant_weights,
     get_fp8_min_max,
 )
+from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
+    use_sm8x_bf16_indexer,
+)
 from vllm.model_executor.utils import storage_view
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -643,6 +646,37 @@ def sparse_attn_indexer(
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
 ) -> torch.Tensor:
+    # MISTRAL (SM8x port): CUDA GPUs without DeepGEMM run the BF16 indexer.
+    if use_sm8x_bf16_indexer():
+        from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
+            sm8x_bf16_sparse_attn_indexer,
+        )
+
+        assert q_scale is None and not use_fp4_cache, (
+            "The SM8x indexer has no FP4 cache"
+        )
+        assert dcp_world_size == 1 and not use_pcp, (
+            "The SM8x indexer supports no context parallelism"
+        )
+        assert candidate_blocks is None, (
+            "The SM8x indexer supports no candidate selection"
+        )
+        return sm8x_bf16_sparse_attn_indexer(
+            hidden_states,
+            _resolve_layer_name(k_cache_prefix),
+            kv_cache,
+            q_quant,
+            k,
+            weights,
+            topk_tokens,
+            max_model_len,
+            total_seq_lens,
+            topk_indices_buffer,
+            skip_k_cache_insert,
+            skip_topk_buffer_clear,
+            topk_backend,
+        )
+
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
     attn_metadata = forward_context.attn_metadata
@@ -1459,13 +1493,35 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
-        if current_platform.is_cuda() and not has_deep_gemm():
+        sm8x = use_sm8x_bf16_indexer()
+        if current_platform.is_cuda() and not has_deep_gemm() and not sm8x:
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
                 "the current vLLM environment."
             )
 
-        if vllm_config.kernel_config.enable_jit_warmup:
+        # MISTRAL (SM8x port): the BF16 indexer neither packs FP8 queries nor
+        # has Triton FP8 E4M3 below SM89; nothing to warm up here.
+        if (
+            vllm_config.kernel_config.enable_jit_warmup
+            and sm8x
+            and topk_indices_buffer.device.type == "cuda"
+        ):
+            from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
+                use_sm8x_int8_indexer,
+                warmup_sm8x_indexer_kernels,
+            )
+
+            idx_heads = getattr(
+                vllm_config.model_config.hf_text_config, "index_n_heads", 4
+            )
+            warmup_sm8x_indexer_kernels(
+                idx_heads,
+                head_dim,
+                use_sm8x_int8_indexer(vllm_config),
+                topk_indices_buffer.device.index or 0,
+            )
+        elif vllm_config.kernel_config.enable_jit_warmup and not sm8x:
             from vllm.v1.attention.ops.common import (
                 _PACK_SEQ_TRITON_KERNEL,
                 _UNPACK_SEQ_TRITON_KERNEL,

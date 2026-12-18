@@ -22,8 +22,16 @@ import torch
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import LOG2E, LOGE2, tl, triton
 from vllm.utils.platform_utils import num_compute_units
+
+
+@functools.cache
+def _kv_quant_view_dtype() -> torch.dtype:
+    if current_platform.is_cuda() and not current_platform.has_device_capability(89):
+        return torch.int8
+    return torch.float8_e4m3fn
 
 _HEAD_DIM = 256
 _GROUP_SIZE = 128
@@ -828,7 +836,7 @@ def _run_sparse_mqa(
         if is_fp8:
             _sparse_mqa_fp8_final_kernel[grid](
                 q,
-                kv.view(torch.float8_e4m3fn),
+                kv.view(_kv_quant_view_dtype()),
                 kv,
                 indices,
                 topk_len_arg,
@@ -895,7 +903,7 @@ def _run_sparse_mqa(
     if is_fp8:
         _sparse_mqa_fp8_split_kernel[split_grid](
             q,
-            kv.view(torch.float8_e4m3fn),
+            kv.view(_kv_quant_view_dtype()),
             kv,
             indices,
             topk_len_arg,
@@ -1068,7 +1076,7 @@ def triton_sparse_mqa_fp8_gather_bf16(
     if num_rows == 0:
         return out
     _gather_mqa_fp8_rows_kernel[(num_rows,)](
-        kv.view(torch.float8_e4m3fn),
+        kv.view(_kv_quant_view_dtype()),
         kv,
         kv.stride(0),
         kv.shape[0],

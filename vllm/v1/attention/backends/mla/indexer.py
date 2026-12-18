@@ -916,6 +916,15 @@ def get_max_prefill_buffer_size(vllm_config: VllmConfig):
     # size while still fitting within the flashmla_sparse workspace.
     # For DeepSeek-V3.2, the max_model_len is 163840.
     #   40 * 163840 * 132 = 865075200 bytes = 825 MB
+    from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
+        use_sm8x_bf16_indexer,
+    )
+
+    if use_sm8x_bf16_indexer():
+        # MISTRAL (SM8x port): the BF16 indexer gathers 256-byte rows and
+        # shares no FlashMLA sparse workspace, so budget factor * max_model_len
+        # rows (128 MiB at 262144 x 2) rather than ~8x that.
+        return max_model_len * factor
     return max_model_len * (576 * 2 // 132) * factor
 
 
@@ -966,11 +975,26 @@ def _supports_deepseek_v4_flattened_device_query_lens(vllm_config: VllmConfig) -
     )
 
 
+def _plans_deep_gemm_schedule() -> bool:
+    """Whether decode metadata carries DeepGEMM's paged-logits schedule. A
+    vLLM install bundles DeepGEMM, so it imports on GPUs it has no kernels for
+    (SM8x), whose BF16 indexer needs no schedule."""
+    return (
+        current_platform.is_cuda()
+        and has_deep_gemm()
+        and current_platform.support_deep_gemm()
+    )
+
+
 def _supports_native_decode(next_n: int) -> bool:
     """Whether decode can pass `next_n` Q rows per request to the kernel
     instead of flattening to one single-token row per query, which re-reads
     the KV tile once per row.
     """
+    if current_platform.is_cuda() and not current_platform.support_deep_gemm():
+        # MISTRAL (SM8x port): the BF16 indexer's paged logits kernel scores
+        # one row per query token, so MTP decode is flattened.
+        return next_n == 1
     if not (current_platform.is_cuda() and has_deep_gemm()):
         return next_n in (1, 2)
     if current_platform.is_device_capability_family(100):
@@ -1902,7 +1926,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
             # DeepGEMM is required for the paged MQA logits on CUDA devices
             schedule_metadata = self.scheduler_metadata_buffer
-            if current_platform.is_cuda() and has_deep_gemm():
+            if _plans_deep_gemm_schedule():
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
                     self.kv_cache_spec.num_states,
@@ -1985,7 +2009,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
         decode.decode_lens.fill_(1)
 
-        if current_platform.is_cuda() and has_deep_gemm():
+        if _plans_deep_gemm_schedule():
             # One slot per SM: drafts decode one token, so no KV multicast.
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,

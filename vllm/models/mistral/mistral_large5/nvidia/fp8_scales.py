@@ -17,6 +17,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
     ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION,
+    ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION,
     MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
 )
 from vllm.transformers_utils.runai_utils import list_safetensors
@@ -56,7 +57,7 @@ def exclude_ml5_modules_without_fp8_scales(vllm_config: VllmConfig) -> None:
     quant_config = vllm_config.quant_config
     if (
         isinstance(quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig)
-        or model_config.quantization == ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION
+        or model_config.quantization in (ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION, ML5_W8A16_MXFP4_ROUTED_EXPERTS_QUANTIZATION)
     ):
         return
     has_built_mxfp8 = isinstance(quant_config, ModelOptMxFp8Config)

@@ -17,7 +17,7 @@ from vllm.v1.worker.gpu.sample.logprob import (
     compute_topk_scores,
 )
 
-CHUNK_SIZE = 1024
+CHUNK_SIZE = 128
 # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
 # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
 TOPK_MAX_ELEMENTS = 64 << 20

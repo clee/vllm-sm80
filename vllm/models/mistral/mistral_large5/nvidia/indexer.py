@@ -23,6 +23,10 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.model_executor.layers.sparse_attn_indexer_sm8x import (
+    use_sm8x_bf16_indexer,
+    use_sm8x_int8_indexer,
+)
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
     SelfAddressedMLASpec,
@@ -71,6 +75,10 @@ def _max_prefill_buffer_size(
     assert factor is not None, "sparse_mla_prefill_workspace_factor must be set"
     hf_text_config = vllm_config.model_config.hf_text_config
     if getattr(hf_text_config, "kv_lora_rank", None) is None:
+        if use_sm8x_bf16_indexer():
+            # MISTRAL (SM8x port): the same row budget as the builder's
+            # `get_max_prefill_buffer_size` on SM8x.
+            return max_model_len * factor
         return max_model_len * (576 * 2 // 132) * factor
     latent_bytes = (hf_text_config.kv_lora_rank + hf_text_config.qk_rope_head_dim) * 2
     entry_bytes = cache_head_dim * cache_dtype.itemsize
@@ -456,10 +464,21 @@ direct_register_custom_op(
 )
 
 
-def indexer_cache_row(config: PreTrainedConfig) -> tuple[int, torch.dtype]:
+def ml5_fp8_indexer(config: PreTrainedConfig) -> bool:
+    """Whether the indexer runs FP8 (as trained) or BF16. CUDA GPUs without
+    DeepGEMM (SM8x: no FP8 MQA-logits kernels, and Triton has no FP8 E4M3
+    below SM89) run the BF16 indexer of `sparse_attn_indexer_sm8x`."""
+    if use_sm8x_bf16_indexer():
+        return False
+    return bool(getattr(config, "dsa_fp8_indexer", True))
+
+
+def indexer_cache_row(
+    config: PreTrainedConfig, vllm_config: VllmConfig | None = None
+) -> tuple[int, torch.dtype]:
     """Elements per token of the indexer key cache and their dtype."""
     head_dim = config.index_head_dim
-    if getattr(config, "dsa_fp8_indexer", True):
+    if ml5_fp8_indexer(config) or use_sm8x_int8_indexer(vllm_config):
         return head_dim + head_dim // 128 * 4, torch.uint8
     return head_dim, torch.bfloat16
 
@@ -483,7 +502,7 @@ def _draft_row_bytes_per_token(
     draft_attn = sum(lt == "full_attention" for lt in draft_layer_types)
     if not draft_attn:
         return 0
-    draft_index_width, draft_index_dtype = indexer_cache_row(draft)
+    draft_index_width, draft_index_dtype = indexer_cache_row(draft, vllm_config)
     return draft_attn * (
         attn_page_size_1_token + draft_index_width * draft_index_dtype.itemsize
     )
@@ -505,7 +524,7 @@ def packed_hybrid_block_size(
     num_indexers = sum(spec.has_indexer for spec in specs)
     if not (num_attn and num_states and num_indexers):
         return None
-    index_width, index_dtype = indexer_cache_row(config)
+    index_width, index_dtype = indexer_cache_row(config, vllm_config)
     row_bytes_per_token = (
         num_attn * attn_page_size_1_token
         + num_indexers * index_width * index_dtype.itemsize
@@ -585,7 +604,7 @@ class MistralLarge5Indexer(nn.Module):
         self.n_heads = config.index_n_heads
         self.head_dim = config.index_head_dim
         self.topk_tokens = config.index_topk
-        self.is_fp8 = getattr(config, "dsa_fp8_indexer", True)
+        self.is_fp8 = ml5_fp8_indexer(config)
         self.n_heads_padded = (
             _padded_indexer_num_heads(self.n_heads) if self.is_fp8 else self.n_heads
         )
@@ -631,7 +650,7 @@ class MistralLarge5Indexer(nn.Module):
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
         )
 
-        cache_head_dim, cache_dtype = indexer_cache_row(config)
+        cache_head_dim, cache_dtype = indexer_cache_row(config, vllm_config)
         self.k_cache = MistralIndexerCache(
             head_dim=cache_head_dim,
             dtype=cache_dtype,

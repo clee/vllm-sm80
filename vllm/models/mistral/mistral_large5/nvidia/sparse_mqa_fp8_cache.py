@@ -11,7 +11,8 @@ import math
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.platforms import current_platform
+from vllm.triton_utils import tl, tldevice, triton
 
 FP8_ROW_BYTES = 528
 _HEAD_SIZE = 256
@@ -66,6 +67,51 @@ def _write_fp8_rows_kernel(
             tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
 
 
+
+
+@triton.jit
+def _write_int8_rows_kernel(
+    key_ptr: tl.tensor,
+    value_ptr: tl.tensor,
+    key_stride: tl.tensor,
+    value_stride: tl.tensor,
+    cache_ptr: tl.tensor,
+    block_stride: tl.tensor,
+    slot_mapping_ptr: tl.tensor,
+    block_size: tl.tensor,
+    amax_floor: tl.tensor,
+    HEAD_SIZE: tl.constexpr,
+    GROUP: tl.constexpr,
+    ROW_BYTES: tl.constexpr,
+) -> None:
+    token = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
+    if slot < 0:
+        return
+    row = (
+        cache_ptr
+        + (slot // block_size) * block_stride
+        + (slot % block_size) * ROW_BYTES
+    )
+    scales = (row + 2 * HEAD_SIZE).to(tl.pointer_type(tl.float32))
+    cols = tl.arange(0, GROUP)
+    for part in tl.static_range(2):
+        if part == 0:
+            src = key_ptr + token * key_stride
+        else:
+            src = value_ptr + token * value_stride
+        for group in tl.static_range(HEAD_SIZE // GROUP):
+            x = tl.load(src + group * GROUP + cols).to(tl.float32)
+            amax = tl.maximum(tl.max(tl.abs(x), axis=0), amax_floor.to(tl.float32))
+            scale = tl.maximum(amax / 127.0, 1e-30)
+            quant = tl.clamp(tldevice.rint(x / scale), -127.0, 127.0).to(tl.int8)
+            tl.store(
+                row + part * HEAD_SIZE + group * GROUP + cols,
+                quant.to(tl.uint8, bitcast=True),
+            )
+            tl.store(scales + part * (HEAD_SIZE // GROUP) + group, scale)
+
+
 def write_fp8_rows(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -95,6 +141,23 @@ def write_fp8_rows(
     )
     num_tokens = slot_mapping.shape[0]
     if num_tokens == 0:
+        return
+    if current_platform.is_cuda() and not current_platform.has_device_capability(89):
+        _write_int8_rows_kernel[(num_tokens,)](
+            key,
+            value,
+            key.stride(0),
+            value.stride(0),
+            cache,
+            cache.stride(0),
+            slot_mapping,
+            cache.shape[1],
+            127.0 * float(scale_floor),
+            HEAD_SIZE=_HEAD_SIZE,
+            GROUP=_GROUP,
+            ROW_BYTES=FP8_ROW_BYTES,
+            num_warps=1,
+        )
         return
     _write_fp8_rows_kernel[(num_tokens,)](
         key,

@@ -2123,7 +2123,12 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
             # Default to fp8_ds_mla KV cache for MistralLarge5 DSA layers to
             # halve KV-cache footprint with matching accuracy; pass
             # --kv-cache-dtype to override.
-            if cache_config.cache_dtype == "auto":
+            # MISTRAL (SM8x port): the FP8 sparse MQA kernels need Triton's
+            # FP8 E4M3 (SM89+); older GPUs keep the BF16 cache.
+            if cache_config.cache_dtype == "auto" and (
+                not current_platform.is_cuda()
+                or current_platform.has_device_capability(89)
+            ):
                 cache_config.cache_dtype = "fp8_ds_mla"
                 logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
             if not cache_config.user_specified_block_size:

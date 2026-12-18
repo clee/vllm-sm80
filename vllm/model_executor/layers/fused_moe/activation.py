@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, tldevice, triton
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
@@ -135,6 +136,8 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
         MoEActivation.GELU_NO_MUL,
         MoEActivation.GELU_TANH_NO_MUL,
         MoEActivation.RELU2_NO_MUL,
+        # MISTRAL (SM8x port): unfused experts (e.g. Marlin) apply it here.
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
     }
 )
 
@@ -316,6 +319,68 @@ def silu_and_mul_with_clamp(
         torch.ops._C.silu_and_mul_with_clamp(output, input, clamp_limit, 1.0, 0.0)
 
 
+def _clamped_relu2_reference(input: torch.Tensor, limit: float) -> torch.Tensor:
+    """relu(bf16(limit * tanh(x / limit)))^2, rounded like Humming's epilogue."""
+    clamped = (limit * torch.tanh(input.float() / limit)).to(input.dtype).float()
+    return torch.relu(clamped).square().to(input.dtype)
+
+
+@triton.jit
+def _clamped_relu2_no_mul_kernel(
+    x_ptr,
+    out_ptr,
+    num_cols,
+    x_row_stride,
+    out_row_stride,
+    limit,
+    inv_limit,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < num_cols
+    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
+    clamped = limit * tldevice.tanh(x.to(tl.float32) * inv_limit)
+    # Round to the activation dtype before squaring, as Humming does.
+    clamped = clamped.to(x_ptr.dtype.element_ty).to(tl.float32)
+    relu = tl.maximum(clamped, 0.0)
+    tl.store(
+        out_ptr + row * out_row_stride + cols,
+        (relu * relu).to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def _get_clamped_relu2_kernel():
+    return _clamped_relu2_no_mul_kernel
+
+
+def clamped_relu2_no_mul(
+    output: torch.Tensor, input: torch.Tensor, limit: float
+) -> torch.Tensor:
+    """Tanh soft-clamped ReLU^2 of Mistral Large 5 routed experts (no gate)."""
+    assert input.shape == output.shape and input.dim() == 2
+    if input.numel() == 0:
+        return output
+    if not (input.is_cuda and input.stride(-1) == 1 and output.stride(-1) == 1):
+        output.copy_(_clamped_relu2_reference(input, limit))
+        return output
+    rows, cols = input.shape
+    block = 1024
+    _get_clamped_relu2_kernel()[(rows, triton.cdiv(cols, block))](
+        input,
+        output,
+        cols,
+        input.stride(0),
+        output.stride(0),
+        limit,
+        1.0 / limit,
+        BLOCK=block,
+        num_warps=4,
+    )
+    return output
+
+
 def apply_moe_activation(
     activation: MoEActivation,
     output: torch.Tensor,
@@ -411,6 +476,12 @@ def apply_moe_activation(
         else:
             F.relu(input, inplace=True)
             torch.square(input, out=output)
+    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        limit = config.activation_clamped_relu2_limit
+        assert limit is not None, (
+            "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit"
+        )
+        clamped_relu2_no_mul(output, input, float(limit))
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 

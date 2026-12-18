@@ -225,7 +225,9 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10)
+        # SM8x runs the BF16 Triton kernels (BF16 KV cache only: Triton has no
+        # FP8 E4M3 below SM89).
+        return capability.major in (8, 9, 10)
 
     @classmethod
     def is_sparse(cls) -> bool:
